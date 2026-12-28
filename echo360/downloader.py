@@ -1,60 +1,42 @@
-import dateutil.parser
-import os
-import sys
+"""
+Echo360 lecture downloader.
+
+Updated for Python 3.11 and Selenium 4.55.
+Uses Selenium Manager for Chrome and Firefox drivers.
+"""
+
 import logging
+import os
 import re
+import sys
+import warnings
+
+import dateutil.parser
+import pip_ensure_version
+import selenium
+import selenium.common.exceptions as seleniumException
+
+from pick import pick
+from selenium import webdriver
+from selenium.webdriver.common.by import By
 
 from .course import EchoCloudCourse
 from .echo_exceptions import EchoLoginError
-from .utils import naive_versiontuple, PERSISTENT_SESSION_FOLDER
+from .utils import PERSISTENT_SESSION_FOLDER, naive_versiontuple
 
-import pip_ensure_version
-from pick import pick
-import selenium
-from selenium import webdriver
-from selenium.webdriver.common.by import By
-from selenium.webdriver.common.desired_capabilities import DesiredCapabilities
-import selenium.common.exceptions as seleniumException
-import warnings  # hide the warnings of phantomjs being deprecated
 
-warnings.filterwarnings("ignore", category=UserWarning, module="selenium")
+warnings.filterwarnings(
+    "ignore",
+    category=UserWarning,
+    module="selenium",
+)
 
 _LOGGER = logging.getLogger(__name__)
 
 
-def build_stealth_driver(
-    use_local_binary,
-    selenium_version_ge_4100,
-    setup_credential,
-    user_agent,
-    log_path,
-    persistent_session,
-):
-    pip_ensure_version.require_package("undetected-chromedriver")
-    import undetected_chromedriver as uc
-
-    kwargs = dict()
-    if persistent_session:
-        kwargs["user_data_dir"] = PERSISTENT_SESSION_FOLDER
-        print(
-            ">> Warning: persistent session *might* not supported by stealth. If it has issue, try to delete '{}' folder.".format(
-                PERSISTENT_SESSION_FOLDER
-            )
-        )
-
-    from selenium.webdriver.chrome.options import Options
-
-    opts = Options()
-    opts.add_argument("--window-size=1920x1080")
-    opts.add_argument("user-agent={}".format(user_agent))
-
-    if not selenium_version_ge_4100:
-        print(">> This version of selenium might not be supported by stealth")
-
-    driver = uc.Chrome(**kwargs)
-
-    return driver
-
+# ============================================================
+# CHROME WEBDRIVER
+# ============================================================
 
 def build_chrome_driver(
     use_local_binary,
@@ -64,45 +46,48 @@ def build_chrome_driver(
     log_path,
     persistent_session,
 ):
+    """
+    Create Chrome WebDriver using Selenium Manager.
+
+    Legacy parameters are retained for compatibility
+    with the existing Echo360 application.
+    """
+
     from selenium.webdriver.chrome.options import Options
+    from selenium.webdriver.chrome.service import Service
 
-    opts = Options()
+    options = Options()
+
     if not setup_credential:
-        opts.add_argument("--headless")
+        options.add_argument("--headless=new")
+
     if persistent_session:
-        folder_path = PERSISTENT_SESSION_FOLDER  # default current dir
-        opts.add_argument("--user-data-dir={}".format(folder_path))
-    opts.add_argument("--window-size=1920x1080")
-    opts.add_argument("user-agent={}".format(user_agent))
-
-    kwargs = dict()
-    if selenium_version_ge_4100:
-        kwargs["options"] = opts
-    else:
-        kwargs["chrome_options"] = opts
-
-    if selenium_version_ge_4100:
-        from selenium.webdriver.chrome.service import Service
-
-        service = Service(**kwargs, log_file=log_path)
-        kwargs = dict(
-            service=service,
-            options=opts,
+        folder_path = os.path.abspath(
+            PERSISTENT_SESSION_FOLDER
         )
-    else:
-        if use_local_binary:
-            # newer selenium helps us to auto-download executable
-            from .binary_downloader.chromedriver import ChromedriverDownloader
-
-            kwargs["executable_path"] = ChromedriverDownloader().get_bin()
-        kwargs.update(
-            dict(
-                service_log_path=log_path,
-                chrome_options=opts,
-            )
+        os.makedirs(folder_path, exist_ok=True)
+        options.add_argument(
+            f"--user-data-dir={folder_path}"
         )
-    return webdriver.Chrome(**kwargs)
 
+    options.add_argument("--window-size=1920,1080")
+
+    if user_agent:
+        options.add_argument(
+            f"--user-agent={user_agent}"
+        )
+
+    service = Service()
+
+    return webdriver.Chrome(
+        service=service,
+        options=options,
+    )
+
+
+# ============================================================
+# FIREFOX WEBDRIVER
+# ============================================================
 
 def build_firefox_driver(
     use_local_binary,
@@ -112,64 +97,97 @@ def build_firefox_driver(
     log_path,
     persistent_session,
 ):
-    if persistent_session and not selenium_version_ge_4100:
-        raise NotImplementedError(
-            "Save-login for Firefox requires selenium>=4.10 (it needs the "
-            "modern Options/Service API). Please upgrade selenium, or use "
-            "--chrome instead."
+    """
+    Create Firefox WebDriver using Selenium Manager.
+    """
+
+    from selenium.webdriver.firefox.options import Options
+    from selenium.webdriver.firefox.service import Service
+
+    options = Options()
+
+    if not setup_credential:
+        options.add_argument("-headless")
+
+    if persistent_session:
+        folder_path = os.path.abspath(
+            PERSISTENT_SESSION_FOLDER
+        )
+        os.makedirs(folder_path, exist_ok=True)
+
+        options.add_argument("-profile")
+        options.add_argument(folder_path)
+
+    if user_agent:
+        options.set_preference(
+            "general.useragent.override",
+            user_agent,
         )
 
-    kwargs = dict()
+    service = Service()
 
-    if selenium_version_ge_4100:
-        from selenium.webdriver.firefox.service import Service
-        from selenium.webdriver.firefox.options import Options
+    return webdriver.Firefox(
+        service=service,
+        options=options,
+    )
 
-        option = Options()
 
-        if persistent_session:
-            # selenium's FirefoxProfile(profile_directory=...) only *copies*
-            # the given directory into a throwaway temp profile, so it can't
-            # be used to persist login state across runs. Passing "-profile
-            # <dir>" as a raw browser argument instead makes geckodriver
-            # launch Firefox directly against that directory, so
-            # cookies/login state get written back to it and survive across
-            # runs, the same way Chrome's --user-data-dir does above.
-            # (geckodriver rejects setting both a --profile argument and a
-            # FirefoxProfile object, so the user-agent override is set as a
-            # plain preference here instead of via a profile.)
-            folder_path = os.path.abspath(PERSISTENT_SESSION_FOLDER)
-            os.makedirs(folder_path, exist_ok=True)
-            option.add_argument("-profile")
-            option.add_argument(folder_path)
-            option.set_preference("general.useragent.override", user_agent)
-        else:
-            profile = webdriver.FirefoxProfile()
-            profile.set_preference("general.useragent.override", user_agent)
-            option.profile = profile
+# ============================================================
+# STEALTH CHROME WEBDRIVER
+# ============================================================
 
-        service = Service(**kwargs, log_file=log_path)
-        kwargs = dict(
-            service=service,
-            options=option,
+def build_stealth_driver(
+    use_local_binary,
+    selenium_version_ge_4100,
+    setup_credential,
+    user_agent,
+    log_path,
+    persistent_session,
+):
+    """
+    Optional undetected-chromedriver integration.
+
+    Compatibility depends on the installed
+    undetected-chromedriver package.
+    """
+
+    pip_ensure_version.require_package(
+        "undetected-chromedriver"
+    )
+
+    import undetected_chromedriver as uc
+
+    options = uc.ChromeOptions()
+
+    options.add_argument(
+        "--window-size=1920,1080"
+    )
+
+    if user_agent:
+        options.add_argument(
+            f"--user-agent={user_agent}"
         )
-    else:
-        # persistent_session is guaranteed False here (checked above).
-        profile = webdriver.FirefoxProfile()
-        profile.set_preference("general.useragent.override", user_agent)
 
-        if use_local_binary:
-            from .binary_downloader.firefoxdriver import FirefoxDownloader
+    kwargs = {
+        "options": options,
+    }
 
-            kwargs["executable_path"] = FirefoxDownloader().get_bin()
-        kwargs.update(
-            dict(
-                service_log_path=log_path,
-                firefox_profile=profile,
-            )
+    if persistent_session:
+        folder_path = os.path.abspath(
+            PERSISTENT_SESSION_FOLDER
         )
-    return webdriver.Firefox(**kwargs)
+        os.makedirs(folder_path, exist_ok=True)
+        kwargs["user_data_dir"] = folder_path
 
+    if not setup_credential:
+        options.add_argument("--headless=new")
+
+    return uc.Chrome(**kwargs)
+
+
+# ============================================================
+# PHANTOMJS
+# ============================================================
 
 def build_phantomjs_driver(
     use_local_binary,
@@ -179,31 +197,22 @@ def build_phantomjs_driver(
     log_path,
     persistent_session,
 ):
-    if persistent_session:
-        raise NotImplementedError(
-            "Save-login not implemented for Firefox! Feel free to make a PR for it..."
-        )
+    """
+    PhantomJS is unsupported by Selenium 4.
+    """
 
-    dcap = dict()
-    dcap.update(DesiredCapabilities.PHANTOMJS)
-    dcap["phantomjs.page.settings.userAgent"] = (
-        "Mozilla/5.0 (iPad; CPU OS 6_0 like Mac OS X) AppleWebKit/536.26 "
-        "(KHTML, like Gecko) Version/6.0 Mobile/10A5376e Safari/8536.25"
+    raise RuntimeError(
+        "PhantomJS is not supported by Selenium 4. "
+        "Use --chrome or --firefox."
     )
-    kwargs = {
-        "desired_capabilities": dcap,
-        "service_log_path": log_path,
-    }
-
-    if use_local_binary:
-        from .binary_downloader.phantomjs import PhantomjsDownloader
-
-        kwargs["executable_path"] = PhantomjsDownloader().get_bin()
-
-    return webdriver.PhantomJS(**kwargs)
 
 
-class EchoDownloader(object):
+# ============================================================
+# ECHO360 DOWNLOADER CLASS
+# ============================================================
+
+class EchoDownloader:
+
     def __init__(
         self,
         course,
@@ -213,58 +222,73 @@ class EchoDownloader(object):
         password,
         setup_credential,
         use_local_binary=False,
-        webdriver_to_use="phantomjs",
+        webdriver_to_use="chrome",
         interactive_mode=False,
         persistent_session=False,
         download_transcripts=False,
         transcripts_only=False,
     ):
+
         self._course = course
-        self.download_transcripts = download_transcripts or transcripts_only
+
+        self.download_transcripts = (
+            download_transcripts or transcripts_only
+        )
+
         self.transcripts_only = transcripts_only
-        root_path = os.path.dirname(os.path.abspath(sys.modules["__main__"].__file__))
-        if output_dir == "":
+
+        root_path = os.getcwd()
+
+        if (
+            not output_dir
+            or output_dir == "default_out_path"
+        ):
             output_dir = root_path
-        self._output_dir = output_dir
+
+        self._output_dir = os.path.abspath(output_dir)
+        os.makedirs(self._output_dir, exist_ok=True)
+
         self._date_range = date_range
         self._username = username
         self._password = password
         self.interactive_mode = interactive_mode
 
-        self.regex_replace_invalid = re.compile(r"[\\\\/:*?\"<>|]")
+        self.regex_replace_invalid = re.compile(
+            r'[\\/:*?"<>|]'
+        )
 
-        # define a log path for phantomjs to output, to prevent hanging due to PIPE being full
-        log_path = os.path.join(root_path, "webdriver_service.log")
+        log_path = os.path.join(
+            root_path,
+            "webdriver_service.log",
+        )
 
-        self._useragent = "Mozilla/5.0 (iPad; CPU OS 6_0 like Mac OS X) AppleWebKit/536.26 (KHTML, like Gecko) Version/6.0 Mobile/10A5376e Safari/8536.25"
-        # self._driver = webdriver.PhantomJS()
+        self._useragent = (
+            "Mozilla/5.0 (iPad; CPU OS 6_0 like Mac OS X) "
+            "AppleWebKit/536.26 (KHTML, like Gecko) "
+            "Version/6.0 Mobile/10A5376e Safari/8536.25"
+        )
 
-        if webdriver_to_use == "phantomjs":
-            selenium_major_version = int(selenium.__version__.split(".")[0])
-            if selenium_major_version >= 4:
-                print("============================================================")
-                print("WARNING: PhantomJS support had been removed in in selenium")
-                print("         version 4. If this app errors out later on, consider")
-                print("         installing earlier version of selenium.")
-                print("         e.g. pip3 install selenium==3.14")
-                print(
-                    "         (see https://github.com/SeleniumHQ/selenium/blob/58122b261a5f5406da8e5252c9ab54c464da7aa8/py/CHANGES#L324)"
-                )
-                print("============================================================")
+        driver_builders = {
+            "chrome": build_chrome_driver,
+            "firefox": build_firefox_driver,
+            "stealth": build_stealth_driver,
+            "phantomjs": build_phantomjs_driver,
+        }
 
-        if webdriver_to_use == "chrome":
-            driver_builder = build_chrome_driver
-        elif webdriver_to_use == "firefox":
-            driver_builder = build_firefox_driver
-        elif webdriver_to_use == "stealth":
-            driver_builder = build_stealth_driver
-        else:
-            driver_builder = build_phantomjs_driver
+        if webdriver_to_use not in driver_builders:
+            raise ValueError(
+                f"Unsupported WebDriver: {webdriver_to_use}"
+            )
+
+        driver_builder = driver_builders[
+            webdriver_to_use
+        ]
 
         self._driver = driver_builder(
             use_local_binary=use_local_binary,
             selenium_version_ge_4100=(
-                naive_versiontuple(selenium.__version__) >= naive_versiontuple("4.10.0")
+                naive_versiontuple(selenium.__version__)
+                >= naive_versiontuple("4.10.0")
             ),
             setup_credential=setup_credential,
             user_agent=self._useragent,
@@ -273,175 +297,371 @@ class EchoDownloader(object):
         )
 
         self.setup_credential = setup_credential
-        # Monkey Patch, set the course's driver to the one from .downloader
+
         self._course.set_driver(self._driver)
+
         self._videos = []
 
+
+    # ========================================================
+    # LOGIN
+    # ========================================================
+
     def login(self):
-        # Initialize to establish the 'anon' cookie that Echo360 sends.
+
         self._driver.get(self._course.url)
-        # First see if we have successfully access course page without the need to login
-        # for example: https://view.streaming.sydney.edu.au:8443/ess/portal/section/ed9b26eb-a785-4f4e-bd51-69f3faab388a
-        if self.find_element_by_partial_id("username") is not None:
+
+        if self.find_element_by_partial_id(
+            "username"
+        ) is not None:
+
             self.loginWithCredentials()
+
         else:
-            # check if it is network error
-            if "<html><head></head><body></body></html>" in self._driver.page_source:
+
+            page_source = self._driver.page_source
+
+            if (
+                "<html><head></head><body></body></html>"
+                in page_source
+            ):
+
                 print("Failed!")
-                print("  > Failed to connect to server, is your internet working...?")
-                _LOGGER.debug("Network seems to be down")
-                _LOGGER.debug(
-                    "Dumping page at %s: %s", self._course.url, self._driver.page_source
+                print(
+                    "  > Failed to connect to server. "
+                    "Check your internet connection."
                 )
-                raise EchoLoginError(self._driver)
-            elif "check your URL" in self._driver.page_source:
-                print("Failed!")
-                print("  > Failed to connet to course page, is the uuid correct...?")
-                _LOGGER.debug("Failed to find a valid course page")
+
                 _LOGGER.debug(
-                    "Dumping page at %s: %s", self._course.url, self._driver.page_source
+                    "Network appears unavailable."
                 )
-                raise EchoLoginError(self._driver)
-            else:
-                # Should be only for the case where login details is not required left
-                print("INFO: No need to login :)")
-                _LOGGER.debug("No username found (no need to login?)")
+
                 _LOGGER.debug(
-                    "Dumping login page at %s: %s",
+                    "Page at %s: %s",
                     self._course.url,
-                    self._driver.page_source,
+                    page_source,
                 )
-        if not isinstance(self._course, EchoCloudCourse):
-            # for canvas echo360
+
+                raise EchoLoginError(self._driver)
+
+            elif "check your URL" in page_source:
+
+                print("Failed!")
+                print(
+                    "  > Failed to connect to course page. "
+                    "Check the course UUID."
+                )
+
+                _LOGGER.debug(
+                    "Invalid course page: %s",
+                    self._course.url,
+                )
+
+                raise EchoLoginError(self._driver)
+
+            else:
+
+                print("INFO: No need to login :)")
+
+                _LOGGER.debug(
+                    "No username field found."
+                )
+
+                _LOGGER.debug(
+                    "Login page at %s: %s",
+                    self._course.url,
+                    page_source,
+                )
+
+        if not isinstance(
+            self._course,
+            EchoCloudCourse,
+        ):
             self.retrieve_real_uuid()
+
         print("Done!")
 
+
+    # ========================================================
+    # CREDENTIAL LOGIN
+    # ========================================================
+
     def loginWithCredentials(self):
-        _LOGGER.debug("Logging in with credentials")
-        # retrieve username / password if not given before
-        if self._username is None or self._password is None:
+
+        _LOGGER.debug(
+            "Logging in with credentials"
+        )
+
+        if (
+            self._username is None
+            or self._password is None
+        ):
+
             print("Credentials needed...")
+
             if self._username is None:
-                if sys.version_info < (3, 0):  # special handling for python2
-                    input = raw_input
-                else:
-                    from builtins import input
                 self._username = input("Unikey: ")
+
             if self._password is None:
                 import getpass
 
                 self._password = getpass.getpass(
-                    "Passowrd for {0}: ".format(self._username)
+                    "Password for {}: ".format(
+                        self._username
+                    )
                 )
-        # Input username and password:
-        # user_name = self._driver.find_element_by_id('j_username')
-        user_name = self.find_element_by_partial_id("username")
+
+        user_name = self.find_element_by_partial_id(
+            "username"
+        )
+
+        if user_name is None:
+            raise EchoLoginError(self._driver)
+
         user_name.clear()
         user_name.send_keys(self._username)
 
-        # user_passwd = self._driver.find_element_by_id('j_password')
-        user_passwd = self.find_element_by_partial_id("password")
+        user_passwd = self.find_element_by_partial_id(
+            "password"
+        )
+
+        if user_passwd is None:
+            raise EchoLoginError(self._driver)
+
         user_passwd.clear()
         user_passwd.send_keys(self._password)
 
         try:
-            login_btn = self._driver.find_element(By.ID, "login-btn")
+
+            login_btn = self._driver.find_element(
+                By.ID,
+                "login-btn",
+            )
+
             login_btn.submit()
+
         except seleniumException.NoSuchElementException:
-            # try submit via enter key
+
             from selenium.webdriver.common.keys import Keys
 
             user_passwd.send_keys(Keys.RETURN)
 
-        # test if the login is success
-        if self.find_element_by_partial_id("username") is not None:
+        if self.find_element_by_partial_id(
+            "username"
+        ) is not None:
+
             print("Failed!")
-            print("  > Failed to login, is your username/password correct...?")
+            print(
+                "  > Login unsuccessful. "
+                "Check your username and password."
+            )
+
             raise EchoLoginError(self._driver)
 
-    def download_all(self):
-        if self.setup_credential:
-            sys.stdout.write(
-                ">> I'm gonna assume you are responsible enough to had "
-                "finished logged in by now ;)\n"
-            )
-        else:
-            sys.stdout.write('>> Logging into "{0}"... '.format(self._course.url))
-            sys.stdout.flush()
-            self.login()
-        sys.stdout.write(">> Retrieving echo360 Course Info... ")
-        sys.stdout.flush()
-        videos = self._course.get_videos().videos
-        print("Done!")
-        # change the output directory to be inside a folder named after the course
-        course_folder_name = self.regex_replace_invalid.sub(
-            "_", "{0}".format(self._course.nice_name).strip()
-        )
-        if course_folder_name in (".", ".."):
-            course_folder_name = "_" + course_folder_name
-        self._output_dir = os.path.join(self._output_dir, course_folder_name)
 
-        filtered_videos = [video for video in videos if self._in_date_range(video.date)]
-        videos_to_be_download = []
-        for video in reversed(filtered_videos):  # reverse so we download newest first
-            lecture_number = self._find_pos(videos, video)
-            # Sometimes a video could have multiple part. This special method returns a
-            # generator where: (i) if it's a multi-part video it will contains multiple
-            # videos and (ii) if it is NOT a multi-part video, it will just
-            # returns itself
-            sub_videos = video.get_all_parts()
-            for sub_i, sub_video in reversed(list(enumerate(sub_videos))):
-                sub_lecture_num = lecture_number + 1
-                # use a friendly way to name sub-part lectures
-                if len(sub_videos) > 1:
-                    sub_lecture_num = "{}.{}".format(sub_lecture_num, sub_i + 1)
-                title = "Lecture {} [{}]".format(sub_lecture_num, sub_video.title)
-                filename = self._get_filename(
-                    self._course.course_id, sub_video.date, title
-                )
-                videos_to_be_download.append((filename, sub_video))
-        if self.interactive_mode:
-            title = (
-                "Select video(s) to be downloaded (SPACE to mark, ENTER to continue):"
+    # ========================================================
+    # DOWNLOAD ALL
+    # ========================================================
+
+    def download_all(self):
+
+        if self.setup_credential:
+
+            sys.stdout.write(
+                ">> Assuming browser login is complete.\n"
             )
+
+        else:
+
+            sys.stdout.write(
+                '>> Logging into "{}"... '.format(
+                    self._course.url
+                )
+            )
+
+            sys.stdout.flush()
+
+            self.login()
+
+        sys.stdout.write(
+            ">> Retrieving Echo360 Course Info... "
+        )
+
+        sys.stdout.flush()
+
+        videos = self._course.get_videos().videos
+
+        print("Done!")
+
+        course_folder_name = (
+            self.regex_replace_invalid.sub(
+                "_",
+                str(self._course.nice_name).strip(),
+            )
+        )
+
+        if course_folder_name in ("", ".", ".."):
+            course_folder_name = "Echo360_Course"
+
+        self._output_dir = os.path.join(
+            self._output_dir,
+            course_folder_name,
+        )
+
+        os.makedirs(
+            self._output_dir,
+            exist_ok=True,
+        )
+
+        filtered_videos = [
+            video
+            for video in videos
+            if self._in_date_range(video.date)
+        ]
+
+        videos_to_be_download = []
+
+        for video in reversed(filtered_videos):
+
+            lecture_number = self._find_pos(
+                videos,
+                video,
+            )
+
+            sub_videos = list(
+                video.get_all_parts()
+            )
+
+            for sub_i, sub_video in reversed(
+                list(enumerate(sub_videos))
+            ):
+
+                sub_lecture_num = lecture_number + 1
+
+                if len(sub_videos) > 1:
+                    sub_lecture_num = "{}.{}".format(
+                        sub_lecture_num,
+                        sub_i + 1,
+                    )
+
+                title = "Lecture {} [{}]".format(
+                    sub_lecture_num,
+                    sub_video.title,
+                )
+
+                filename = self._get_filename(
+                    self._course.course_id,
+                    sub_video.date,
+                    title,
+                )
+
+                videos_to_be_download.append(
+                    (filename, sub_video)
+                )
+
+        if self.interactive_mode:
+
+            if not videos_to_be_download:
+                print(
+                    "No recordings available for selection."
+                )
+                return
+
+            title = (
+                "Select video(s) to download "
+                "(SPACE to mark, ENTER to continue):"
+            )
+
             selected = pick(
-                [v[0] for v in videos_to_be_download],
+                [
+                    video[0]
+                    for video in videos_to_be_download
+                ],
                 title,
                 multiselect=True,
                 min_selection_count=1,
             )
-            videos_to_be_download = [videos_to_be_download[s[1]] for s in selected]
+
+            videos_to_be_download = [
+                videos_to_be_download[item[1]]
+                for item in selected
+            ]
 
         print("=" * 60)
-        print("    Course: {0}".format(self._course.nice_name))
+
         print(
-            "      Total videos to download: {0} out of {1}".format(
-                len(videos_to_be_download), len(videos)
+            "    Course: {}".format(
+                self._course.nice_name
             )
         )
+
+        print(
+            "      Total videos to download: "
+            "{} out of {}".format(
+                len(videos_to_be_download),
+                len(videos),
+            )
+        )
+
         print("=" * 60)
 
         downloaded_videos = []
+
         for filename, video in videos_to_be_download:
+
             downloaded = False
+
             if self.transcripts_only:
                 pass
+
             elif video.url is False:
+
                 print(
-                    ">> Skipping Lecture '{0}' as it says it does "
-                    "not contain any video.".format(filename)
+                    ">> Skipping Lecture '{}' because "
+                    "it contains no video.".format(
+                        filename
+                    )
                 )
+
             else:
-                downloaded = video.download(self._output_dir, filename)
-            if self.download_transcripts:
-                transcript_downloaded = video.download_transcript(
-                    self._output_dir, filename
+
+                downloaded = video.download(
+                    self._output_dir,
+                    filename,
                 )
-                downloaded = downloaded or transcript_downloaded
+
+            if self.download_transcripts:
+
+                transcript_downloaded = (
+                    video.download_transcript(
+                        self._output_dir,
+                        filename,
+                    )
+                )
+
+                downloaded = (
+                    downloaded or transcript_downloaded
+                )
+
             if downloaded:
-                downloaded_videos.insert(0, filename)
-        print(self.success_msg(self._course.course_name, downloaded_videos))
-        self._driver.close()
+                downloaded_videos.insert(
+                    0,
+                    filename,
+                )
+
+        print(
+            self.success_msg(
+                self._course.course_name,
+                downloaded_videos,
+            )
+        )
+
+        self._driver.quit()
+
+
+    # ========================================================
+    # PROPERTIES
+    # ========================================================
 
     @property
     def useragent(self):
@@ -451,52 +671,95 @@ class EchoDownloader(object):
     def useragent(self, useragent):
         self._useragent = useragent
 
+
+    # ========================================================
+    # INTERNAL METHODS
+    # ========================================================
+
     def _initialize(self, echo_course):
         self._driver.get(self._course.url)
 
     def _get_filename(self, course, date, title):
+
         if course:
-            # add [:150] to avoid filename too long exception
-            filename = "{} - {} - {}".format(course, date, title[:150])
+            filename = "{} - {} - {}".format(
+                course,
+                date,
+                title[:150],
+            )
         else:
-            filename = "{} - {}".format(date, title[:150])
-        # replace invalid character for files
-        return self.regex_replace_invalid.sub("_", filename)
+            filename = "{} - {}".format(
+                date,
+                title[:150],
+            )
+
+        return self.regex_replace_invalid.sub(
+            "_",
+            filename,
+        )
 
     def _in_date_range(self, date_string):
-        the_date = dateutil.parser.parse(date_string).date()
-        return self._date_range[0] <= the_date and the_date <= self._date_range[1]
+
+        the_date = dateutil.parser.parse(
+            date_string
+        ).date()
+
+        return (
+            self._date_range[0]
+            <= the_date
+            <= self._date_range[1]
+        )
 
     def _find_pos(self, videos, the_video):
-        # compare by object id, because date could possibly be the same in some case.
         return videos.index(the_video)
 
     def success_msg(self, course_name, videos):
+
         bar = "=" * 65
-        msg = "\n{0}\n".format(bar)
-        msg += "    Course: {0}".format(self._course.nice_name)
-        msg += "\n{0}\n".format(bar)
+
+        msg = "\n{}\n".format(bar)
+
+        msg += "    Course: {}".format(
+            self._course.nice_name
+        )
+
+        msg += "\n{}\n".format(bar)
+
         msg += "    Successfully downloaded:\n"
-        for i in videos:
-            msg += "        {}\n".format(i)
-        msg += "{0}\n".format(bar)
+
+        for filename in videos:
+            msg += "        {}\n".format(filename)
+
+        msg += "{}\n".format(bar)
+
         return msg
 
-    def find_element_by_partial_id(self, id):
+    def find_element_by_partial_id(self, element_id):
+
         try:
+
             return self._driver.find_element(
-                By.XPATH, "//*[contains(@id,'{0}')]".format(id)
+                By.XPATH,
+                "//*[contains(@id,'{}')]".format(
+                    element_id
+                ),
             )
+
         except seleniumException.NoSuchElementException:
             return None
 
     def retrieve_real_uuid(self):
-        # patch for cavas (canvas.sydney.edu.au) where uuid is hidden in page source
-        # we detect it by trying to retrieve the real uuid
-        uuid = re.search(
-            "/ess/client/section/([0-9a-zA-Z]{8}-[0-9a-zA-Z]{4}-[0-9a-zA-Z]{4}-[0-9a-zA-Z]{4}-[0-9a-zA-Z]{12})",
+
+        uuid_match = re.search(
+            r"/ess/client/section/"
+            r"([0-9a-zA-Z]{8}-"
+            r"[0-9a-zA-Z]{4}-"
+            r"[0-9a-zA-Z]{4}-"
+            r"[0-9a-zA-Z]{4}-"
+            r"[0-9a-zA-Z]{12})",
             self._driver.page_source,
         )
-        if uuid is not None:
-            uuid = uuid.groups()[0]
-            self._course._uuid = uuid
+
+        if uuid_match is not None:
+            self._course._uuid = uuid_match.group(1)
+            

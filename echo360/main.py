@@ -1,26 +1,28 @@
+"""
+Echo360 Videos Downloader
+Command-line entry point.
+
+Updated for Python 3.11 and Selenium 4.55.
+
+ChromeDriver and GeckoDriver are managed by Selenium Manager.
+"""
+
 import argparse
-import os
-import sys
-import re
 import logging
+import os
+import re
+import shutil
+import sys
 import time
-import selenium
+
 from datetime import datetime
+from urllib.parse import urlparse
 
-try:
-    import pick
-except ImportError as e:
-    # check if this is windows, if so install windows curse on the fly
-    if "win32" not in sys.platform:
-        raise e
-    import subprocess
-
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "windows-curses"])
-
-from .echo_exceptions import EchoLoginError
-from .downloader import EchoDownloader
 from .course import EchoCourse, EchoCloudCourse
+from .downloader import EchoDownloader
+from .echo_exceptions import EchoLoginError
 from .utils import PERSISTENT_SESSION_FOLDER
+
 
 _DEFAULT_BEFORE_DATE = datetime(2900, 1, 1).date()
 _DEFAULT_AFTER_DATE = datetime(1100, 1, 1).date()
@@ -28,467 +30,605 @@ _DEFAULT_AFTER_DATE = datetime(1100, 1, 1).date()
 _LOGGER = logging.getLogger(__name__)
 
 
-def try_parse_date(date_string, fmt):
+# ============================================================
+# DATE HANDLING
+# ============================================================
+
+def try_parse_date(date_string, fmt="%Y-%m-%d"):
     try:
         return datetime.strptime(date_string, fmt).date()
     except ValueError:
-        print("Error parsing date input:", sys.exc_info())
-        sys.exit(1)
+        raise ValueError(
+            f"Invalid date: {date_string}. Expected YYYY-MM-DD."
+        )
 
+
+# ============================================================
+# COMMAND-LINE ARGUMENTS
+# ============================================================
 
 def handle_args():
-    parser = argparse.ArgumentParser(description="Download lectures from  portal.")
+
+    parser = argparse.ArgumentParser(
+        description="Download lecture recordings from Echo360."
+    )
+
     parser.add_argument(
         "url",
-        help="Full URL of the echo360 course page, \
-              or only the UUID (which defaults to USYD). \
-              The URL of the course's video lecture page, \
-              for example: http://recordings.engineering.illinois.edu/ess/portal/section/115f3def-7371-4e98-b72f-6efe53771b2a)",  # noqa
         metavar="ECHO360_URL",
+        help="Full Echo360 course URL or course UUID.",
     )
+
     parser.add_argument(
         "--output",
         "-o",
-        help="Path to the desired output directory. The output \
-                             directory must exist. Otherwise the current \
-                             directory is used.",
         metavar="OUTPUT_PATH",
+        help="Directory for downloaded recordings.",
     )
+
     parser.add_argument(
         "--after-date",
-        dest="after_date",
-        help="Only download lectures newer than AFTER_DATE \
-                             (inclusive). Note: this may be combined with \
-                             --before-date.",
-        metavar="AFTER_DATE(YYYY-MM-DD)",
+        metavar="YYYY-MM-DD",
+        help="Download recordings on or after this date.",
     )
+
     parser.add_argument(
         "--before-date",
-        dest="before_date",
-        help="Only download lectures older than BEFORE_DATE \
-                              (inclusive). Note: this may be combined with \
-                              --after-date",
-        metavar="BEFORE_DATE(YYYY-MM-DD)",
+        metavar="YYYY-MM-DD",
+        help="Download recordings on or before this date.",
     )
+
     parser.add_argument(
         "--unikey",
         "-u",
-        dest="unikey",
-        help="Your unikey for your University of \
-                              Sydney elearning account",
-        metavar="UNIKEY",
+        help="University of Sydney username.",
     )
+
     parser.add_argument(
         "--password",
         "-p",
-        dest="password",
-        help="Your password for your University of \
-                              Sydney elearning account",
-        metavar="PASSWORD",
+        help="University of Sydney password.",
     )
+
     parser.add_argument(
         "--setup-credentials",
         action="store_true",
-        default=False,
-        dest="setup_credential",
-        help="Open a chrome instance to expose an ability for user to log into \
-                                any website to obtain credentials needed before proceeding. \
-                                (implies using chrome-driver)",
+        help="Open a visible browser for institutional login.",
     )
+
     parser.add_argument(
         "--persistent-session",
         "-P",
         action="store_true",
-        default=False,
-        dest="persistent_session",
-        help="Starts a persistent session (helps to store credentials). Session uses \
-            '{}' folder. Supported by chrome and firefox (firefox requires selenium>=4.10).".format(
-            PERSISTENT_SESSION_FOLDER
+        help=(
+            "Preserve browser session information in "
+            f"{PERSISTENT_SESSION_FOLDER}."
         ),
     )
+
     parser.add_argument(
         "--download-phantomjs-binary",
         action="store_true",
-        default=False,
-        dest="download_binary",
-        help="Force the echo360.py script to download a local \
-                              binary file for phantomjs (will override system bin)",
+        help="Legacy PhantomJS option (unsupported).",
     )
-    parser.add_argument(
-        "--stealth",
-        action="store_true",
-        default=False,
-        dest="use_stealth",
-        help="Use Stealth Chrome Driver to bypass some bot detection (e.g. useful for FIDO).",
-    )
-    parser.add_argument(
+
+    browser_group = parser.add_mutually_exclusive_group()
+
+    browser_group.add_argument(
         "--chrome",
         action="store_true",
-        default=False,
-        dest="use_chrome",
-        help="Use Chrome Driver instead of phantomjs webdriver. You \
-                              must have chromedriver installed in your PATH.",
+        help="Use Chrome (default).",
     )
-    parser.add_argument(
+
+    browser_group.add_argument(
         "--firefox",
         action="store_true",
-        default=False,
-        dest="use_firefox",
-        help="Use Firefox Driver instead of phantomjs webdriver. You \
-                              must have geckodriver installed in your PATH.",
+        help="Use Firefox.",
     )
+
+    browser_group.add_argument(
+        "--stealth",
+        action="store_true",
+        help="Use optional stealth Chrome driver.",
+    )
+
     parser.add_argument(
         "--echo360cloud",
         action="store_true",
-        default=False,
-        help="Treat the given hostname as echo360 cloud platform.",
+        help="Force Echo360 Cloud URL handling.",
     )
+
     parser.add_argument(
         "--interactive",
         "-i",
         action="store_true",
-        default=False,
-        help="Interactively pick the lectures you want, instead of download all \
-                              (default) or based on dates .",
+        help="Interactively select recordings.",
     )
+
     parser.add_argument(
         "--alternative_feeds",
         "-a",
         action="store_true",
-        default=False,
-        dest="alternative_feeds",
-        help="Download first two video feeds. Since some university have multiple \
-                video feeds, with this option on the downloader will also try to download \
-                the second video, which could be the alternative feed. Might only work on \
-                some 'echo360.org' hosts.",
+        help="Attempt to download alternative video feeds.",
     )
+
     parser.add_argument(
         "--transcripts",
         "-T",
         action="store_true",
-        default=False,
-        dest="download_transcripts",
-        help="Also download each lecture's transcript (as .txt, plus .vtt captions \
-                when available) alongside the video. Only supported on echo360 cloud.",
+        help="Download transcripts alongside recordings.",
     )
+
     parser.add_argument(
         "--transcripts-only",
         "-t",
         action="store_true",
-        default=False,
-        dest="transcripts_only",
-        help="Download only the lecture transcripts (as .txt, plus .vtt captions \
-                when available) instead of the videos. Only supported on echo360 cloud.",
+        help="Download transcripts without videos.",
     )
+
     parser.add_argument(
         "--debug",
         action="store_true",
-        default=False,
-        dest="enable_degbug",
-        help="Enable extensive logging.",
+        help="Enable detailed logging.",
     )
 
-    redirection_option = parser.add_mutually_exclusive_group(required=False)
-    redirection_option.add_argument(
+    redirect_group = parser.add_mutually_exclusive_group()
+
+    redirect_group.add_argument(
         "--auto",
         action="store_true",
-        help="Only effective for 'echo360.org' host. When set, this script will attempts to \
-                              automatically redirects after you had logged into your \
-                              institution's SSO.",
+        help="Automatically detect Echo360 authentication.",
     )
-    redirection_option.add_argument(
+
+    redirect_group.add_argument(
         "--manual",
         "-m",
         action="store_true",
-        help="[Deprecated] Only effective for 'echo360.org' host. When set, the script requires user to \
-                              manually continue the script within the terminal. This is the \
-                              default behaviour and exists only for backward compatibility reason.",
+        help="Manually continue after browser authentication.",
     )
 
-    args = vars(parser.parse_args())
-    course_url = args["url"]
+    args = parser.parse_args()
 
-    output_path = (
-        os.path.expanduser(args["output"])
-        if args["output"] is not None
-        else "default_out_path"
-    )
-    output_path = output_path if os.path.isdir(output_path) else "default_out_path"
+    return args
 
-    after_date = (
-        try_parse_date(args["after_date"], "%Y-%m-%d")
-        if args["after_date"]
-        else _DEFAULT_AFTER_DATE
-    )
-    before_date = (
-        try_parse_date(args["before_date"], "%Y-%m-%d")
-        if args["before_date"]
-        else _DEFAULT_BEFORE_DATE
+
+# ============================================================
+# LOGGING
+# ============================================================
+
+def setup_logging(enable_debug=False):
+
+    logging_level = (
+        logging.DEBUG if enable_debug else logging.INFO
     )
 
-    username = args["unikey"]
-    password = args["password"]
-    # check if the given uuid is actually a full URL
-    course_hostname = re.search(
-        "https?:[/]{2}[^/]*", course_url
-    )  # would be none if it does not exists
-    if course_hostname is not None:
-        course_hostname = course_hostname.group()
-    else:
-        _LOGGER.info(
-            "Non-URL value is given, defaults to University of Sydney's echo system"
-        )
-        _LOGGER.info("Use the full URL if you want to use this in other University")
+    # Use the working directory rather than the executable path.
+    root_path = os.getcwd()
 
-    args_without_sensitive_info = dict(args)
-    args_without_sensitive_info.pop("unikey", None)
-    args_without_sensitive_info.pop("password", None)
-    _LOGGER.debug("Input args: %s", args_without_sensitive_info)
-    _LOGGER.debug("Hostname: %s, UUID: %s", course_hostname, course_url)
-
-    webdriver_to_use = "phantomjs"
-    if args["use_stealth"]:
-        webdriver_to_use = "stealth"
-    elif args["use_chrome"]:
-        webdriver_to_use = "chrome"
-    elif args["use_firefox"]:
-        webdriver_to_use = "firefox"
-
-    return (
-        course_url,
-        course_hostname,
-        output_path,
-        after_date,
-        before_date,
-        username,
-        password,
-        args["setup_credential"],
-        args["download_binary"],
-        webdriver_to_use,
-        args["interactive"],
-        args["enable_degbug"],
-        not args["auto"],
-        args["alternative_feeds"],
-        args["echo360cloud"],
-        args["persistent_session"],
-        args["download_transcripts"],
-        args["transcripts_only"],
+    log_path = os.path.join(
+        root_path,
+        "echo360Downloader.log",
     )
 
-
-def main():
-    (
-        course_url,
-        course_hostname,
-        output_path,
-        after_date,
-        before_date,
-        username,
-        password,
-        setup_credential,
-        download_binary,
-        webdriver_to_use,
-        interactive_mode,
-        enable_degbug,
-        manual,
-        alternative_feeds,
-        usingEcho360Cloud,
-        persistent_session,
-        download_transcripts,
-        transcripts_only,
-    ) = handle_args()
-
-    setup_logging(enable_degbug)
-
-    if not usingEcho360Cloud and any(
-        token in course_hostname for token in ["echo360.org", "echo360.net"]
-    ):
-        print("> Echo360 Cloud platform detected")
-        print("> This implies setup_credential, and using web_driver")
-        print(">> Please login with your SSO details and type continue when logged in.")
-        print("-" * 65)
-        usingEcho360Cloud = True
-        setup_credential = True
-    if usingEcho360Cloud:  # for manual --echo360cloud flag
-        setup_credential = True
-
-    def cmd_exists(x):
-        return any(
-            os.access(os.path.join(path, x), os.X_OK)
-            for path in os.environ["PATH"].split(os.pathsep)
-        )
-
-    # NOTE: local binary will always override system PATH binary
-    use_local_binary = True
-
-    if setup_credential and webdriver_to_use == "phantomjs":
-        # setup credentials must use web driver
-        webdriver_to_use = "chrome"
-    if webdriver_to_use == "chrome":
-        from .binary_downloader.chromedriver import (
-            ChromedriverDownloader as binary_downloader,
-        )
-
-        binary_type = "chromedriver"
-    elif webdriver_to_use == "firefox":
-        from .binary_downloader.firefoxdriver import (
-            FirefoxDownloader as binary_downloader,
-        )
-
-        binary_type = "geckodriver"
-    elif webdriver_to_use == "stealth":
-        binary_type = None
-    else:
-        from .binary_downloader.phantomjs import (
-            PhantomjsDownloader as binary_downloader,
-        )
-
-        binary_type = "phantomjs"
-
-    if binary_type:
-        binary_downloader = binary_downloader()  # initialise class
-        _LOGGER.debug(
-            "binary_downloader link: %s, bin path: %s",
-            binary_downloader.get_download_link(),
-            binary_downloader.get_bin(),
-        )
-        # First test for existance of localbinary file
-        if not os.path.isfile(binary_downloader.get_bin()):
-            # If failed, then test for existance of global executable in PATH
-            if cmd_exists(binary_type):
-                use_local_binary = False
-                _LOGGER.debug("Using global binary file")
-            else:
-                # None exists, download binary file
-                start_download_binary(binary_downloader, binary_type)
-                _LOGGER.debug("Downloading binary file")
-
-    if download_binary:
-        start_download_binary(binary_downloader, binary_type, manual=True)
-        exit(0)
-
-    if usingEcho360Cloud:
-        # echo360 cloud
-        course_uuid = re.search(
-            "[^/]([0-9a-zA-Z]+[-])+[0-9a-zA-Z]+", course_url
-        ).group()  # retrieve the last part of the URL
-        course = EchoCloudCourse(
-            course_uuid,
-            course_hostname,
-            alternative_feeds,
-            skip_video_discovery=transcripts_only,
-        )
-    else:
-        # import it here for monkey patching gevent, to fix the followings:
-        # MonkeyPatchWarning: Monkey-patching ssl after ssl has already been
-        # imported may lead to errors, including RecursionError on Python 3.6.
-        from . import hls_downloader
-
-        course_uuid = re.search(
-            "[^/]+(?=/$|$)", course_url
-        ).group()  # retrieve the last part of the URL
-        course = EchoCourse(course_uuid, course_hostname)
-    downloader = EchoDownloader(
-        course,
-        output_path,
-        date_range=(after_date, before_date),
-        username=username,
-        password=password,
-        setup_credential=setup_credential,
-        use_local_binary=use_local_binary,
-        webdriver_to_use=webdriver_to_use,
-        interactive_mode=interactive_mode,
-        persistent_session=persistent_session,
-        download_transcripts=download_transcripts,
-        transcripts_only=transcripts_only,
-    )
-
-    _LOGGER.debug(
-        '>>> Download will use "{}" webdriver from {} executable <<<'.format(
-            binary_type, "LOCAL" if use_local_binary else "GLOBAL"
-        )
-    )
-    if setup_credential:
-        run_setup_credential(
-            downloader._driver, course_hostname, echo360_cloud=True, manual=manual
-        )
-        try:
-            downloader._driver.set_window_size(0, 0)
-            raise selenium.common.exceptions.InvalidArgumentException()
-        except selenium.common.exceptions.InvalidArgumentException:
-            # fallback to default size
-            # see https://github.com/soraxas/echo360/issues/50
-            downloader._driver.set_window_size(800, 600)
-    downloader.download_all()
-
-
-def start_download_binary(binary_downloader, binary_type, manual=False):
-    print("=" * 65)
-    if not manual:
-        print(
-            "Binary file of {0} not found, will initiate a download process now...".format(
-                binary_type
-            )
-        )
-    binary_downloader.download()
-    print("Done!")
-    print("=" * 65)
-
-
-def run_setup_credential(webdriver, url, echo360_cloud=False, manual=False):
-    webdriver.get(url)
-    # for making it compatiable with Python 2 & 3
-    from sys import version_info
-
-    try:
-        if echo360_cloud and not manual:
-            print(
-                " >> After you finished logging into echo360 cloud, the window "
-                "should be automatically redirected and continued. If it got stuck, "
-                "please contact the author :)"
-            )
-        elif manual:
-            print(" >> After you finished logging in, type 'continue' in the terminal.")
-        while True:
-            if echo360_cloud and not manual:
-                # for debugging:
-                # import pickle
-                # with open("cookies", "rb") as f:
-                #     for c in pickle.load(f):
-                #         webdriver.add_cookie(c)
-
-                # automatically wait for the Auth Token from webdriver
-                if any("ECHO_JWT" in c["name"] for c in webdriver.get_cookies()):
-                    # with open('cookies', 'wb') as f:
-                    #     pickle.dump(webdriver.get_cookies(), f)
-                    #     exit()
-                    break
-                time.sleep(2)
-            else:
-                if version_info[0] > 2:
-                    user_inputs = input("> Type 'continue' and press [enter]\n")
-                else:
-                    user_inputs = raw_input("> Type 'continue' and press [enter]\n")
-                if user_inputs.lower() == "continue":
-                    break
-    except KeyboardInterrupt:
-        pass
-
-
-def setup_logging(enable_degbug=False):
-    # set up logging to file - see previous section for more details
-    logging_level = logging.DEBUG if enable_degbug else logging.INFO
-    root_path = os.path.dirname(os.path.abspath(sys.modules["__main__"].__file__))
-    log_path = os.path.join(root_path, "echo360Downloader.log")
     logging.basicConfig(
         level=logging_level,
-        format="[%(levelname)s: %(asctime)s] %(name)-12s %(message)s",
+        format=(
+            "[%(levelname)s: %(asctime)s] "
+            "%(name)-12s %(message)s"
+        ),
         datefmt="%m-%d %H:%M",
         filename=log_path,
         filemode="w",
+        force=True,
     )
-    # define a Handler which writes INFO messages or higher to the sys.stderr
+
     console = logging.StreamHandler()
+
     console.setLevel(logging_level)
-    console.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
-    logging.getLogger("").addHandler(console)  # add handler to the root logger
+
+    console.setFormatter(
+        logging.Formatter(
+            "%(levelname)s: %(message)s"
+        )
+    )
+
+    logging.getLogger("").addHandler(console)
+
+    _LOGGER.debug(
+        "Logging initialized: %s",
+        log_path,
+    )
+
+
+# ============================================================
+# URL HANDLING
+# ============================================================
+
+def parse_course_url(course_url, force_cloud=False):
+
+    parsed = urlparse(course_url)
+
+    # UUID-only input retains the original USYD behavior.
+    if not parsed.scheme:
+
+        if "/" in course_url or not course_url.strip():
+            raise ValueError(
+                "Provide a complete Echo360 URL or a course UUID."
+            )
+
+        return {
+            "hostname": None,
+            "uuid": course_url.strip(),
+            "cloud": force_cloud,
+        }
+
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(
+            "Echo360 URL must begin with http:// or https://"
+        )
+
+    hostname = (
+        f"{parsed.scheme}://{parsed.netloc}"
+    )
+
+    hostname_lower = parsed.netloc.lower()
+
+    cloud = (
+        force_cloud
+        or "echo360.org" in hostname_lower
+        or "echo360.net" in hostname_lower
+    )
+
+    # Reject Canvas launch URLs.
+    if "instructure.com" in hostname_lower:
+        raise ValueError(
+            "This is a Canvas URL, not an Echo360 course URL. "
+            "Open Echo360 through Canvas and copy the actual "
+            "Echo360 course page URL."
+        )
+
+    if cloud:
+
+        match = re.search(
+            r"/section/([0-9a-fA-F-]{36})(?:/|$)",
+            parsed.path,
+        )
+
+        if not match:
+            raise ValueError(
+                "Could not find an Echo360 Cloud section UUID "
+                "in the supplied URL."
+            )
+
+        course_uuid = match.group(1)
+
+    else:
+
+        course_uuid = parsed.path.rstrip("/").split("/")[-1]
+
+        if not course_uuid:
+            raise ValueError(
+                "Could not determine the course identifier."
+            )
+
+    return {
+        "hostname": hostname,
+        "uuid": course_uuid,
+        "cloud": cloud,
+    }
+
+
+# ============================================================
+# BROWSER AUTHENTICATION
+# ============================================================
+
+def run_setup_credential(
+    driver,
+    url,
+    echo360_cloud=False,
+    manual=False,
+):
+
+    if not url:
+        raise ValueError(
+            "A complete Echo360 URL is required for browser login."
+        )
+
+    driver.get(url)
+
+    print()
+    print("=" * 65)
+    print("Echo360 Browser Authentication")
+    print("=" * 65)
+
+    print(
+        "Complete your institutional login in the browser window."
+    )
+
+    if manual:
+
+        input(
+            "After completing login, type continue "
+            "or press ENTER to proceed: "
+        )
+
+        return
+
+    if echo360_cloud:
+
+        print(
+            "Monitoring browser session for Echo360 authentication."
+        )
+
+        try:
+
+            while True:
+
+                cookies = driver.get_cookies()
+
+                authenticated = any(
+                    "ECHO_JWT" in cookie.get("name", "")
+                    for cookie in cookies
+                )
+
+                if authenticated:
+                    print("Echo360 authentication detected.")
+                    break
+
+                time.sleep(2)
+
+        except KeyboardInterrupt:
+
+            print(
+                "\nAuthentication monitoring interrupted."
+            )
+
+            raise
+
+    else:
+
+        input(
+            "Press ENTER after completing authentication: "
+        )
+
+
+# ============================================================
+# MAIN APPLICATION
+# ============================================================
+
+def main():
+
+    args = handle_args()
+
+    setup_logging(args.debug)
+
+    _LOGGER.info("Starting Echo360 downloader")
+
+    # --------------------------------------------------------
+    # Validate options
+    # --------------------------------------------------------
+
+    if args.download_phantomjs_binary:
+        raise RuntimeError(
+            "PhantomJS is unsupported with Selenium 4.55. "
+            "Use Chrome or Firefox instead."
+        )
+
+    if args.transcripts_only:
+        args.transcripts = True
+
+    # --------------------------------------------------------
+    # Parse course URL
+    # --------------------------------------------------------
+
+    course_info = parse_course_url(
+        args.url,
+        force_cloud=args.echo360cloud,
+    )
+
+    course_hostname = course_info["hostname"]
+    course_uuid = course_info["uuid"]
+    using_echo360_cloud = course_info["cloud"]
+
+    _LOGGER.debug(
+        "Course hostname: %s",
+        course_hostname,
+    )
+
+    _LOGGER.debug(
+        "Course UUID: %s",
+        course_uuid,
+    )
+
+    # --------------------------------------------------------
+    # Output directory
+    # --------------------------------------------------------
+
+    if args.output:
+
+        output_path = os.path.abspath(
+            os.path.expanduser(args.output)
+        )
+
+    else:
+
+        output_path = os.getcwd()
+
+    os.makedirs(
+        output_path,
+        exist_ok=True,
+    )
+
+    _LOGGER.info(
+        "Output directory: %s",
+        output_path,
+    )
+
+    # --------------------------------------------------------
+    # Date range
+    # --------------------------------------------------------
+
+    after_date = (
+        try_parse_date(args.after_date)
+        if args.after_date
+        else _DEFAULT_AFTER_DATE
+    )
+
+    before_date = (
+        try_parse_date(args.before_date)
+        if args.before_date
+        else _DEFAULT_BEFORE_DATE
+    )
+
+    if after_date > before_date:
+        raise ValueError(
+            "--after-date must not be later than --before-date."
+        )
+
+    date_range = (
+        after_date,
+        before_date,
+    )
+
+    # --------------------------------------------------------
+    # Browser selection
+    # --------------------------------------------------------
+
+    webdriver_to_use = "chrome"
+
+    if args.firefox:
+        webdriver_to_use = "firefox"
+
+    elif args.stealth:
+        webdriver_to_use = "stealth"
+
+    # Selenium Manager handles browser drivers.
+    use_local_binary = False
+
+    _LOGGER.info(
+        "Selected browser: %s",
+        webdriver_to_use,
+    )
+
+    # --------------------------------------------------------
+    # Authentication options
+    # --------------------------------------------------------
+
+    setup_credential = args.setup_credentials
+
+    if using_echo360_cloud:
+        setup_credential = True
+
+    # --------------------------------------------------------
+    # Course initialization
+    # --------------------------------------------------------
+
+    if using_echo360_cloud:
+
+        if not course_hostname:
+            raise ValueError(
+                "Echo360 Cloud requires a complete course URL."
+            )
+
+        course = EchoCloudCourse(
+            course_uuid,
+            course_hostname,
+            args.alternative_feeds,
+            skip_video_discovery=args.transcripts_only,
+        )
+
+    else:
+
+        # Preserve the original delayed HLS import.
+        from . import hls_downloader
+
+        course = EchoCourse(
+            course_uuid,
+            course_hostname,
+        )
+
+    # --------------------------------------------------------
+    # Initialize downloader
+    # --------------------------------------------------------
+
+    downloader = EchoDownloader(
+        course=course,
+        output_dir=output_path,
+        date_range=date_range,
+        username=args.unikey,
+        password=args.password,
+        setup_credential=setup_credential,
+        use_local_binary=use_local_binary,
+        webdriver_to_use=webdriver_to_use,
+        interactive_mode=args.interactive,
+        persistent_session=args.persistent_session,
+        download_transcripts=args.transcripts,
+        transcripts_only=args.transcripts_only,
+    )
+
+    # --------------------------------------------------------
+    # Authenticate
+    # --------------------------------------------------------
+
+    try:
+
+        if setup_credential:
+
+            run_setup_credential(
+                downloader._driver,
+                args.url,
+                echo360_cloud=using_echo360_cloud,
+                manual=args.manual,
+            )
+
+            try:
+
+                downloader._driver.set_window_size(
+                    800,
+                    600,
+                )
+
+            except Exception as exc:
+
+                _LOGGER.warning(
+                    "Unable to resize browser window: %s",
+                    exc,
+                )
+
+        # ----------------------------------------------------
+        # Download
+        # ----------------------------------------------------
+
+        downloader.download_all()
+
+    except EchoLoginError:
+
+        _LOGGER.error(
+            "Echo360 authentication failed."
+        )
+
+        raise
+
+    except KeyboardInterrupt:
+
+        print(
+            "\nDownload interrupted by user."
+        )
+
+        raise
+
+    finally:
+
+        try:
+            downloader._driver.quit()
+        except Exception:
+            pass
+
+
+# ============================================================
+# DIRECT EXECUTION
+# ============================================================
+
+if __name__ == "__main__":
+    main()
+    
